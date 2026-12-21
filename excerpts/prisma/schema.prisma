@@ -1,0 +1,444 @@
+// Distill のデータベース定義（読むための抜粋）。
+// 本体の prisma/schema.prisma から、認証・OAuth と、会話の原文・ノート・ノートの版のモデルと、
+// それが使う列挙型だけを自動で残したもの。ほかのモデルと、それを指すリレーションの項目は除いている（docs/public-scope.md）。
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------- 列挙型 ----------
+
+enum SourceKind {
+  chat_paste
+  memo
+  markdown
+  import_file
+  // MCP で AI クライアントから保存した会話。原文は AI が書き写したもので、貼り付けより正確さが落ちる
+  mcp_transcript
+
+  @@map("source_kind")
+}
+
+enum AiProvider {
+  chatgpt
+  claude
+  codex
+  other
+  none
+
+  @@map("ai_provider")
+}
+
+enum SourceStatus {
+  inbox
+  processed
+  archived
+
+  @@map("source_status")
+}
+
+enum NoteStatus {
+  draft
+  active
+  archived
+
+  @@map("note_status")
+}
+
+enum RevisionReason {
+  create
+  edit
+  regenerate
+  import
+  restore
+
+  @@map("revision_reason")
+}
+
+// ---------- 利用者 ----------
+
+// 利用者は 1 人だが、所有権の確認を user_id で書けるように最上位のテーブルに持たせる（ADR 0006）。
+// Better Auth の user として使う。項目名は Better Auth の決まり（name・emailVerified・image）に合わせる。
+model User {
+  id               String   @id @default(uuid(7)) @db.Uuid
+  email            String   @unique
+  name             String   @default("")
+  emailVerified    Boolean  @default(false) @map("email_verified")
+  image            String?
+  // デモ環境（DISTILL_AUTH_MODE=demo）のゲスト。24 時間で消す（src/server/demo/cleanup.ts）
+  isAnonymous      Boolean  @default(false) @map("is_anonymous")
+  // 2 段階認証（TOTP）を有効にしているか。デモ環境のメールアドレスとパスワードのログインで使う
+  twoFactorEnabled Boolean  @default(false) @map("two_factor_enabled")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  sessions   AuthSession[]
+  accounts   AuthAccount[]
+  twoFactors AuthTwoFactor[]
+
+  oauthClients       OauthClient[]
+  oauthRefreshTokens OauthRefreshToken[]
+  oauthAccessTokens  OauthAccessToken[]
+  oauthConsents      OauthConsent[]
+
+  sources    Source[]
+  notes      Note[]
+
+  @@map("users")
+}
+
+// ---------- 認証（Better Auth） ----------
+// Better Auth が読み書きする表。項目名は Better Auth の決まりに合わせ、列名だけを snake_case にする。
+// GitHub ログインだけを使い、利用を許可するのは GitHub の不変のアカウント ID 1 つだけ（src/server/auth-config.ts）。
+
+model AuthSession {
+  id        String   @id @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  // ブラウザの Cookie に入る値。漏れると本人になりすませるため、ログや画面に出さない
+  token     String   @unique
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(3)
+  ipAddress String?  @map("ip_address")
+  userAgent String?  @map("user_agent")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  oauthRefreshTokens OauthRefreshToken[]
+  oauthAccessTokens  OauthAccessToken[]
+
+  @@index([userId])
+  @@map("auth_sessions")
+}
+
+model AuthAccount {
+  id                    String    @id @db.Uuid
+  userId                String    @map("user_id") @db.Uuid
+  // GitHub の場合は、変わらない数値のアカウント ID（ユーザー名ではない）
+  accountId             String    @map("account_id")
+  providerId            String    @map("provider_id")
+  accessToken           String?   @map("access_token")
+  refreshToken          String?   @map("refresh_token")
+  accessTokenExpiresAt  DateTime? @map("access_token_expires_at") @db.Timestamptz(3)
+  refreshTokenExpiresAt DateTime? @map("refresh_token_expires_at") @db.Timestamptz(3)
+  scope                 String?
+  idToken               String?   @map("id_token")
+  password              String?
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([providerId, accountId])
+  @@index([userId])
+  @@map("auth_accounts")
+}
+
+// 2 段階認証（TOTP）の秘密の値と予備のコード（Better Auth の two-factor プラグイン）。
+// secret と backupCodes は Better Auth が BETTER_AUTH_SECRET で暗号化して入れる。ログや画面に出さない
+model AuthTwoFactor {
+  id                      String    @id @db.Uuid
+  userId                  String    @map("user_id") @db.Uuid
+  secret                  String
+  backupCodes             String    @map("backup_codes")
+  verified                Boolean   @default(true)
+  failedVerificationCount Int       @default(0) @map("failed_verification_count")
+  lockedUntil             DateTime? @map("locked_until") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([secret])
+  @@map("auth_two_factors")
+}
+
+model AuthVerification {
+  id         String   @id @db.Uuid
+  identifier String
+  value      String
+  expiresAt  DateTime @map("expires_at") @db.Timestamptz(3)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([identifier])
+  @@map("auth_verifications")
+}
+
+// ---------- 公開版の MCP（OAuth の認可サーバー。docs/adr/0009-remote-mcp-oauth.md） ----------
+// Better Auth の mcp・cimd・jwt プラグインが使う表。列は Better Auth の定義に合わせる（名前だけ snake_case にする）。
+// トークン・秘密の値はログや画面に出さない。
+
+// アクセストークン（JWT）に署名する鍵。秘密鍵は BETTER_AUTH_SECRET で暗号化して入る
+model Jwks {
+  id         String    @id @db.Uuid
+  publicKey  String    @map("public_key")
+  privateKey String    @map("private_key")
+  alg        String?
+  crv        String?
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  expiresAt  DateTime? @map("expires_at") @db.Timestamptz(3)
+
+  @@map("oauth_jwks")
+}
+
+// つないだ AI（クライアント）。CIMD で、client_id の URL の文書から作る
+model OauthClient {
+  id                               String   @id @db.Uuid
+  clientId                         String   @unique @map("client_id")
+  clientSecret                     String?  @map("client_secret")
+  clientDiscoveryId                String?  @map("client_discovery_id")
+  disabled                         Boolean  @default(false)
+  skipConsent                      Boolean? @map("skip_consent")
+  enableEndSession                 Boolean? @map("enable_end_session")
+  subjectType                      String?  @map("subject_type")
+  scopes                           Json?
+  clientCredentialsScopes          Json?    @map("client_credentials_scopes")
+  userId                           String?  @map("user_id") @db.Uuid
+  name                             String?
+  uri                              String?
+  icon                             String?
+  contacts                         Json?
+  tos                              String?
+  policy                           String?
+  softwareId                       String?  @map("software_id")
+  softwareVersion                  String?  @map("software_version")
+  softwareStatement                String?  @map("software_statement")
+  redirectUris                     String[] @map("redirect_uris")
+  postLogoutRedirectUris           Json?    @map("post_logout_redirect_uris")
+  backchannelLogoutUri             String?  @map("backchannel_logout_uri")
+  backchannelLogoutSessionRequired Boolean? @map("backchannel_logout_session_required")
+  tokenEndpointAuthMethod          String?  @map("token_endpoint_auth_method")
+  applicationType                  String?  @map("application_type")
+  jwks                             String?
+  jwksUri                          String?  @map("jwks_uri")
+  grantTypes                       Json?    @map("grant_types")
+  responseTypes                    Json?    @map("response_types")
+  requirePKCE                      Boolean? @map("require_pkce")
+  dpopBoundAccessTokens            Boolean  @default(false) @map("dpop_bound_access_tokens")
+  referenceId                      String?  @map("reference_id")
+  metadata                         String?
+  createdAt                        DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                        DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user          User?                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  resources     OauthClientResource[]
+  refreshTokens OauthRefreshToken[]
+  accessTokens  OauthAccessToken[]
+  consents      OauthConsent[]
+
+  @@index([userId])
+  @@map("oauth_clients")
+}
+
+// トークンの宛先（このアプリでは /mcp だけ）
+model OauthResource {
+  id                            String   @id @db.Uuid
+  identifier                    String   @unique
+  name                          String
+  accessTokenTtl                Int?     @map("access_token_ttl")
+  refreshTokenTtl               Int?     @map("refresh_token_ttl")
+  signingAlgorithm              String?  @map("signing_algorithm")
+  signingKeyId                  String?  @map("signing_key_id")
+  allowedScopes                 Json?    @map("allowed_scopes")
+  customClaims                  String?  @map("custom_claims")
+  dpopBoundAccessTokensRequired Boolean  @default(false) @map("dpop_bound_access_tokens_required")
+  disabled                      Boolean  @default(false)
+  policyVersion                 Int      @default(0) @map("policy_version")
+  metadata                      String?
+  createdAt                     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                     DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  clients OauthClientResource[]
+
+  @@map("oauth_resources")
+}
+
+model OauthClientResource {
+  id         String   @id @db.Uuid
+  clientId   String   @map("client_id")
+  resourceId String   @map("resource_id")
+  metadata   String?
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  client   OauthClient   @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  resource OauthResource @relation(fields: [resourceId], references: [identifier], onDelete: Cascade)
+
+  @@index([clientId])
+  @@index([resourceId])
+  @@map("oauth_client_resources")
+}
+
+// リフレッシュトークン（30 日。使うたびに替わる）。token はハッシュで入る
+model OauthRefreshToken {
+  id                      String    @id @db.Uuid
+  token                   String    @unique
+  clientId                String    @map("client_id")
+  sessionId               String?   @map("session_id") @db.Uuid
+  userId                  String    @map("user_id") @db.Uuid
+  referenceId             String?   @map("reference_id")
+  authorizationCodeId     String?   @map("authorization_code_id")
+  resources               Json?
+  requestedUserInfoClaims Json?     @map("requested_user_info_claims")
+  scopes                  String[]
+  expiresAt               DateTime? @map("expires_at") @db.Timestamptz(3)
+  revoked                 DateTime? @db.Timestamptz(3)
+  rotatedAt               DateTime? @map("rotated_at") @db.Timestamptz(3)
+  rotationReplayResponse  String?   @map("rotation_replay_response")
+  rotationReplayExpiresAt DateTime? @map("rotation_replay_expires_at") @db.Timestamptz(3)
+  authTime                DateTime? @map("auth_time") @db.Timestamptz(3)
+  confirmation            String?
+  createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  client       OauthClient        @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  session      AuthSession?       @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  user         User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessTokens OauthAccessToken[]
+
+  @@index([clientId])
+  @@index([sessionId])
+  @@index([userId])
+  @@index([authorizationCodeId])
+  @@map("oauth_refresh_tokens")
+}
+
+// 中身の読めないアクセストークンを出すときに使う（このアプリは JWT を出すので、ふだんは空）
+model OauthAccessToken {
+  id                      String    @id @db.Uuid
+  token                   String?   @unique
+  clientId                String    @map("client_id")
+  sessionId               String?   @map("session_id") @db.Uuid
+  userId                  String?   @map("user_id") @db.Uuid
+  referenceId             String?   @map("reference_id")
+  authorizationCodeId     String?   @map("authorization_code_id")
+  resources               Json?
+  requestedUserInfoClaims Json?     @map("requested_user_info_claims")
+  refreshId               String?   @map("refresh_id") @db.Uuid
+  scopes                  String[]
+  expiresAt               DateTime? @map("expires_at") @db.Timestamptz(3)
+  revoked                 DateTime? @db.Timestamptz(3)
+  confirmation            String?
+  createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  client  OauthClient        @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  session AuthSession?       @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  user    User?              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refresh OauthRefreshToken? @relation(fields: [refreshId], references: [id], onDelete: Cascade)
+
+  @@index([clientId])
+  @@index([sessionId])
+  @@index([userId])
+  @@index([authorizationCodeId])
+  @@index([refreshId])
+  @@map("oauth_access_tokens")
+}
+
+// 同意（どの AI に、どのスコープを許したか）。「接続を解除」で消す
+model OauthConsent {
+  id                      String   @id @db.Uuid
+  clientId                String   @map("client_id")
+  userId                  String?  @map("user_id") @db.Uuid
+  referenceId             String?  @map("reference_id")
+  resources               Json?
+  requestedUserInfoClaims Json?    @map("requested_user_info_claims")
+  scopes                  String[]
+  createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt               DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  client OauthClient @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  user   User?       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([clientId])
+  @@index([userId])
+  @@map("oauth_consents")
+}
+
+// クライアントの署名付きの確認（private_key_jwt）を 2 回使わせないための記録
+model OauthClientAssertion {
+  id        String   @id
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(3)
+
+  @@map("oauth_client_assertions")
+}
+
+// ---------- 原文 ----------
+
+model Source {
+  id          String       @id @default(uuid(7)) @db.Uuid
+  userId      String       @map("user_id") @db.Uuid
+  kind        SourceKind
+  provider    AiProvider   @default(none)
+  title       String?
+  // 原文は加工せずに保存する（AI による整理の後も保持）
+  rawText     String       @map("raw_text")
+  memo        String?
+  // 改行・空白を正規化した原文の SHA-256。同じ会話の二重登録を防ぐ
+  contentHash String       @map("content_hash") @db.Char(64)
+  status      SourceStatus @default(inbox)
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  notes          Note[]
+
+  @@unique([userId, contentHash])
+  @@index([userId, status, createdAt])
+  @@map("sources")
+}
+
+// ---------- ノート ----------
+
+model Note {
+  id                 String     @id @default(uuid(7)) @db.Uuid
+  userId             String     @map("user_id") @db.Uuid
+  sourceId           String?    @map("source_id") @db.Uuid
+  // 取り込み候補ごとのキー。同じ候補の再送でノートを二重に作らない（NULL 同士は重複とみなされない）
+  importKey          String?    @map("import_key") @db.Char(64)
+  title              String
+  learnedOn          DateTime   @map("learned_on") @db.Date
+  // NoteDocument（docs/content-schema.md）。保存前に必ず Zod で検証する
+  document           Json
+  schemaVersion      Int        @map("schema_version")
+  // 検索用。保存時にアプリで生成する（pg_trgm の GIN 索引はマイグレーション SQL で作成）
+  searchText         String     @default("") @map("search_text")
+  status             NoteStatus @default(active)
+  // understanding_records の最新の自己評価のコピー（一覧の絞り込み用）
+  understandingLevel Int?       @map("understanding_level") @db.SmallInt
+  nextReviewOn       DateTime?  @map("next_review_on") @db.Date
+  deletedAt          DateTime?  @map("deleted_at") @db.Timestamptz(3)
+  createdAt          DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user                 User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // ノートが参照している原文は削除させない
+  source               Source?               @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  revisions            NoteRevision[]
+
+  @@unique([userId, importKey])
+  @@index([userId, deletedAt, learnedOn(sort: Desc)])
+  @@index([userId, understandingLevel])
+  @@index([userId, nextReviewOn])
+  // 日本語の部分一致検索用のトライグラム索引（pg_trgm 拡張はマイグレーション SQL で有効化）
+  @@index([searchText(ops: raw("gin_trgm_ops"))], map: "notes_search_text_trgm_idx", type: Gin)
+  @@index([title(ops: raw("gin_trgm_ops"))], map: "notes_title_trgm_idx", type: Gin)
+  @@map("notes")
+}
+
+model NoteRevision {
+  id              String         @id @default(uuid(7)) @db.Uuid
+  noteId          String         @map("note_id") @db.Uuid
+  document        Json
+  schemaVersion   Int            @map("schema_version")
+  reason          RevisionReason
+  generationRunId String?        @map("generation_run_id") @db.Uuid
+  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  note          Note           @relation(fields: [noteId], references: [id], onDelete: Cascade)
+
+  @@index([noteId, createdAt(sort: Desc)])
+  @@map("note_revisions")
+}

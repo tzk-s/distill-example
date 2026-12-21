@@ -1,0 +1,140 @@
+# Distill の CI。lint・整形・型・テスト・ビルド・依存の脆弱性を確認する。
+#
+# CI は段階ごとに動かすものを決めている。GitHub Actions の無料枠の節約のため。
+#   - check（軽いチェック）：PR のすべての段階と、main への push で動く
+#   - integration・docker（重いジョブ）：PR が Ready for review になったとき、そのあとの push、手動（Run workflow）でだけ動く
+#     下書きの間・main への push・文書だけの変更のときは動かさない
+# 重いジョブはワークフローごと（paths）ではなく、ジョブの条件（if）で止める。
+# main を保護して必須チェックにしたときに、ジョブの条件で止めたものは成功として扱われ、マージが止まらないため。
+name: ci
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同じ PR に新しいコミットが来たら、古い実行は止める。main への push は止めない
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NEXT_TELEMETRY_DISABLED: '1'
+
+jobs:
+  check:
+    name: lint・型・ユニットテスト・ビルド
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # PR では「main に取り込んだ形」のコミットと、その1つ前（main）を比べる
+          fetch-depth: 2
+      # 文書・雛形だけの変更なら、重いジョブ（integration・docker）を動かさない
+      - name: 文書だけの変更かを調べる
+        id: changes
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # 比べられないとき（git diff の失敗）は、ここでジョブが失敗する（黙って重いジョブを飛ばさない）
+          files="$(git diff --name-only HEAD^1 HEAD)"
+          code=false
+          while IFS= read -r f; do
+            case "$f" in
+              ''|*.md|docs/*) ;;
+              *) code=true; echo "コードの変更: $f" ;;
+            esac
+          done <<< "$files"
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: npm test
+      # DATABASE_URL なしでビルドできること（ビルド時に DB へ接続しない）を確かめる
+      - run: npm run build
+      - name: 依存パッケージの脆弱性
+        run: npm audit --audit-level=high
+
+  integration:
+    name: 結合テスト・E2E（PostgreSQL）
+    needs: check
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.draft == false && needs.check.outputs.code == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: distill
+          # CI の使い捨て DB 専用の値（秘密情報ではない）
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: distill_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U distill -d distill_test"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://distill:ci-only@127.0.0.1:5432/distill_test
+      TEST_DATABASE_URL: postgresql://distill:ci-only@127.0.0.1:5432/distill_test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: マイグレーションを適用
+        run: npx prisma migrate deploy
+      - name: スキーマとマイグレーションに差分がないこと
+        run: npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
+      - run: npm run test:integration
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test --trace off
+      - name: アプリ用の権限を絞ったロールを作る（本番の Neon と同じ SQL。docs/deployment.md §3.3）
+        run: psql "$DATABASE_URL" --no-psqlrc --quiet -v ON_ERROR_STOP=1 -v pw=ci-app-only < scripts/sql/neon-app-role.sql
+      - name: GitHub ログイン方式の E2E（権限を絞ったロールで接続する）
+        run: npm run test:e2e:github -- --trace off
+        env:
+          DATABASE_URL: postgresql://distill_app:ci-app-only@127.0.0.1:5432/distill_test
+      - name: デモ環境用の DB を作る（demo 方式は DB 名に demo を含む DB でしか起動しない）
+        run: |
+          psql "$DATABASE_URL" --no-psqlrc --quiet -v ON_ERROR_STOP=1 -c 'CREATE DATABASE distill_demo_ci'
+          DATABASE_URL=postgresql://distill:ci-only@127.0.0.1:5432/distill_demo_ci npx prisma migrate deploy
+      - name: デモ環境の E2E（ゲスト・登録・2 段階認証）
+        run: npm run test:e2e:demo -- --trace off
+        env:
+          E2E_DEMO_DATABASE_URL: postgresql://distill:ci-only@127.0.0.1:5432/distill_demo_ci
+      - name: デモ環境の E2E（確認のメールを送る設定。メールは送らずサーバーの出力から読む）
+        run: npm run test:e2e:demo-mail -- --trace off
+        env:
+          E2E_DEMO_DATABASE_URL: postgresql://distill:ci-only@127.0.0.1:5432/distill_demo_ci
+
+  docker:
+    name: 本番用イメージのビルド（Cloud Run 用。公開はしない）
+    needs: check
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.draft == false && needs.check.outputs.code == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build --tag distill:ci .
